@@ -7,6 +7,10 @@ import shutil
 from scipy.ndimage import median_filter
 from astropy.time import Time
 import datetime
+from mpl_toolkits.axes_grid1 import make_axes_locatable
+import matplotlib.pyplot as plt
+from matplotlib import colors
+from matplotlib.ticker import ScalarFormatter
 
 from stistools.calstis import calstis
 from stistools.ocrreject import ocrreject
@@ -16,13 +20,13 @@ from stistools.basic2d import basic2d
 SIDE2_MJD_START = 52091.  # July 1, 2001
 
 
-def update_header_from_input(filename, input_list, dark_v_temp=0.07, s2ref_temp=18.):
+def update_header_from_input(filename, input_list, dark_v_temp=0.07, s2ref_temp=18., stability_file=None, hot_pix_thresh=0.1):
     """Updates header of output file using keywords from the input data
 
     If a header keyword is not consistent in this step, an error will be
     raised.
 
-    Note that `dark_v_temp` and `s2ref_temp` are only used for dark files.
+    Note that `dark_v_temp`, `s2ref_temp`, `stability_file`, and `hot_pix_thresh` are only used for dark files.
     """
     targname = get_keyword(input_list, 'TARGNAME', 0)
     if targname == 'BIAS':
@@ -158,13 +162,20 @@ def update_header_from_input(filename, input_list, dark_v_temp=0.07, s2ref_temp=
         hdu_out[0].header.add_history('hot pixels in that normalized dark are updated into the ')
         hdu_out[0].header.add_history('baseline dark. These hot pixels have a value higher than ')
         hdu_out[0].header.add_history('(baseline dark current + 5 sigma of the new dark).')
-        hdu_out[0].header.add_history('The pixels hotter than 0.1 electron/sec in this dark')
-        hdu_out[0].header.add_history('are being assigned a DQ value of 16.')
         hdu_out[0].header.add_history('Previously hot pixels that have fully annealed out ')
         hdu_out[0].header.add_history('between the observing dates of the baseline and the')
         hdu_out[0].header.add_history('new dark are being assigned a value equal to that in')
         hdu_out[0].header.add_history('a median-filtered (kernel = 5x5 pixels) version of')
         hdu_out[0].header.add_history('the baseline dark.')
+        if stability_file:
+            with pyfits.open(stability_file) as mask:
+                f_thresh = mask[0].header['FTHRESH']
+            hdu_out[0].header.add_history(f'The pixels hotter than {hot_pix_thresh:g} electron/sec in this dark')
+            hdu_out[0].header.add_history('are being assigned a DQ value of 16 if their dark current')
+            hdu_out[0].header.add_history('was unstable over the anneal period, or 32 if it was stable.')
+            hdu_out[0].header.add_history('Here DQ=32 does not mean a large blemish.')
+            hdu_out[0].header.add_history(f'Unstable means an F-ratio above {f_thresh:g}')
+            hdu_out[0].header.add_history('For a pixel over the anneal period, (see WFC3 ISR 2018-15).')
 
     with pyfits.open(filename) as ref:
         hdu_out.append(pyfits.ImageHDU(data=ref[1].data))
@@ -753,3 +764,250 @@ def make_path_safe(filename):
     filename = 'refdir$' + filename
 
     return filename
+
+def get_unstable_pixels(flt_list, anneal_number, hot_pix_thresh, stability_file, plot):
+    """Find unstable pixels across a set of dqicorr/blevcorr/biascorr/temp scaled darks 
+
+    Follows the WFC3/UVIS code by Matthew Bourque/ Jennifer Medina, the ACS/WFC code by Dave Borncamp, 
+    and the stis-pixhist code by Doug Branton outlined in WFC3 ISR 2018-15 and ACS ISR 2017-05
+
+    Parameters
+    ----------
+    flt_list : list
+        list of input dark files over a basedark period
+    anneal_number : int
+        anneal number for the basedark period
+    hot_pix_thresh : float
+        threshold for identifying hot pixels in counts/s
+    stability_file : str
+        name of the output file with 0s where unstable 1s where stable.
+    plot : bool
+        option to make diagnostic plots
+
+    Returns
+    -------
+    filename : str
+        full_path to the bias subtracted file
+    """
+    if stability_file is None:
+        label = 'stability_mask.fits' if anneal_number is None else f'anneal_{anneal_number}_stability_mask.fits'
+        stability_file = os.path.join(os.path.dirname(flt_list[0]), label)
+    stability_file = os.path.abspath(stability_file)
+
+    # STEP 0: Remove CR flags from the DQ array of the input darks because previous steps in make_basedark() used bd_crreject to get a combined basedark
+    # That has the side effect of populating the flt images with DQ=8192 on a lot of the unstable pixels we actually want to flag as DQ=16
+    for filename in flt_list:
+        with pyfits.open(filename, mode='update') as crj_hdu:
+            crj_hdu[('dq', 1)].data &= ~2**13  # Remove any existing DQ=8192 flags
+
+    # STEP 0.5: Get the dark exposure time for each flt and assert that they're are the same
+    dark_exptimes = [pyfits.getval(filename, 'TEXPTIME', 0) for filename in flt_list]
+    assert all(exptime == dark_exptimes[0] for exptime in dark_exptimes), "All input darks must have the same exposure time"
+    dark_exptime = dark_exptimes[0]
+
+    # STEP 1: Now remove actual cosmic rays with parameters CRSIGMAS=40,39,38, CRRADIUS=2.5, and CRTHRESH=0 (different than bd_crreject and based on the WFC3 ISR suggested parameters):
+    input_flts = ', '.join(flt_list) # ocrreject needs it in this format
+    path, name = os.path.split(flt_list[0])
+    name, ext = os.path.splitext(name)
+    trailerfile = os.path.join(path, name + '_anneal_ocrreject_log.txt')
+    output_file = os.path.join(path, name + '_anneal_crj.fits')
+    if os.access(output_file, os.F_OK | os.W_OK):
+        os.remove(output_file)
+    # CR reject them (2 pixel grow square around each) but CRRADIUS is a bit counter-inutive, based on how I understood "Rejection Propagation to Neighboring Pixels" from STIS ISR 1998-11
+    # CRRADIUS=2.5 should be a square centered on the CR pixel with length 5 pixels, which is kind of what WFC3 does: 
+    # "To ensure that the wings of the cosmic rays are completely flagged, we “grow” (i.e. expand) the cosmic ray masks in the DQ arrays of the * blv tmp.fits by a radius of 2 pixels"
+    status = ocrreject(input_flts, output_file, crsigmas='40,39,38', crradius=2.5, crthresh=0, trailer=trailerfile)
+    if status != 0:
+        try:
+            print()
+            with open(trailerfile) as tr:
+                for line in tr.readlines():
+                    print('    {}'.format(line.strip()))
+        finally:
+            raise Exception(f"OCRREJECT failed to combine the darks in this anneal for unstable pixel flagging")
+
+    # STEP 2: Replace specific DQ values with NaNs since we don't want them throwing off the F-ratio. From WFC3 ISR 2018-15:
+    # pixels that are flagged in the DQ arrays, i.e. bad detector pixels (flag=4), saturated pixels (flag=256), 
+    # pixels with bad flat values (flag=512), sink pixels (flag=1024), and cosmic rays (flag=8192), 
+    # are set to a NaN value so that they are ignored during future analysis.
+
+    for filename in flt_list:
+        # copy all the flt files to a new file with _cleaned.fits suffix so we don't overwrite the original flts
+        path, name = os.path.split(filename)
+        name, ext = os.path.splitext(name)
+        cleaned_flts = os.path.join(path, name + '_cleaned.fits')
+        shutil.copy(filename, cleaned_flts)
+        with pyfits.open(cleaned_flts, mode = 'update') as hdul:
+            data_array = hdul[1].data
+            err_array = hdul[2].data
+            dq_array = hdul[3].data
+            
+            bad_flags = 4 | 256 | 512 | 1024 | 8192
+            bad_mask = (dq_array & bad_flags) != 0
+            data_array[bad_mask] = np.nan
+            err_array[bad_mask] = np.nan
+            
+            # Re-assign the datas array with the NaNs
+            hdul[1].data = data_array
+            hdul[2].data = err_array
+
+    flt_list_cleaned = [os.path.join(os.path.split(f)[0], os.path.splitext(os.path.split(f)[1])[0] + '_cleaned.fits') for f in flt_list]
+    
+    # STEP 3: Get the F Ratio. On ACS and WFC3 they make an hd5f file for with each column as the Y axis and each dark as the X. 
+    # Here we can just make data cubes for SCI, ERR, DQs (a bit slower but works)
+    sci_arrays = [] 
+    err_arrays = []
+    for f in flt_list_cleaned:
+        with pyfits.open(f) as hdul:
+            sci_arrays.append(hdul[1].data)
+            err_arrays.append(hdul[2].data)
+    # data cubes for numpy: 0 axis is time, 1 axis is detector Y, 2 axis is detector X (so shape is N_darksx1024x1024)
+    sci_cube = np.stack(sci_arrays)
+    err_cube = np.stack(err_arrays)
+
+    # Per-pixel stats over the anneal
+    sci_mean = np.nanmean(sci_cube, axis=0)
+    sci_var  = np.nanvar(sci_cube, axis=0)
+    err_var  = np.nanmean(err_cube**2, axis=0)
+
+    # F ratio (WFC3 ISR 2018-15 Eq. 1 / findf.py multi_read line 88)
+    f_image = (sci_var - err_var) / sci_mean + 1
+
+    # STEP 4: Find a suitable F Ratio threshold using f_image, sci_mean
+    stability_threshold = get_stability_threshold(f_image=f_image, sci_mean=sci_mean, hot_pix_thresh=(hot_pix_thresh*dark_exptime), dark_exptime=dark_exptime, anneal_number=anneal_number, plot=True, plot_dir=os.path.dirname(stability_file))
+
+    # STEP 5: Apply this threshold to the f_image and get a pixel stability mask 
+    stability_mask = np.where(f_image > stability_threshold, False, True)
+
+    # STEP 6: Save this as a FITS file for use in the weekdarks in the same anneal
+    hdu = pyfits.PrimaryHDU(stability_mask.astype(np.uint8))
+    hdu.header['ANNEAL'] = (anneal_number, 'Anneal period number')
+    hdu.header['FTHRESH'] = (float(stability_threshold), 'F-ratio stability threshold')
+    hdu.header['HOTTHRSH'] = (float((hot_pix_thresh*dark_exptime)), 'Hot pixel threshold [counts]')
+    hdu.header['NDARKS'] = (len(flt_list), f'Number of {dark_exptime}s darks used')
+    hdu.header['DATE'] = (datetime.datetime.now().isoformat(timespec='seconds'), 'Creation date')
+    hdu.header['COMMENT'] = '1 = stable pixel, 0 = unstable'
+    hdu.writeto(stability_file, overwrite=True)
+
+    # STEP 7: Clean up the intermediate files
+    for f in flt_list_cleaned:
+        os.remove(f)
+
+    return stability_file
+
+
+def get_stability_threshold(f_image, sci_mean, hot_pix_thresh, dark_exptime, anneal_number, plot, plot_dir='.'):
+    """Take an F-ratio and mean counts image over an anneal and recreate WFC3's method of finding a stability threshold.
+    
+    Parameters
+    ----------
+    f_image : 2d array
+        Pixel stability metric over the anneal
+    sci_mean : 2d array
+        Mean counts of each pixel over the anneal
+    hot_pix_thresh : float
+        Value in counts (NOT COUNTS/S!) to consider as hot
+    anneal_number : int
+        Anneal number, only used in plotting
+    plot : bool
+        Make a sci_mean vs f_image plot
+
+    Returns
+    -------
+    stability_threshold : float
+        F-ratio that changes the population of cold stable pixels by < 0.5%
+    """
+
+    # Code adopted from WFC3's pixhist.uvis.utils.get_stability_threshold(scimean, fratio, postflash)
+
+    # The fratio's that we will iterate through in order to determine the
+    # correct f threshold for this anneal.
+    f_thresholds = np.arange(1.0, 15.0, 0.1)
+    detector_size = sci_mean.shape[0] * sci_mean.shape[1]
+
+    # Determine curve of unstable/stable percentages
+    hot_unstables = []
+    hot_stables = []
+    cold_unstables = []
+    cold_stables = []
+    for f_threshold in f_thresholds:
+        hot_unstable = np.where((sci_mean > hot_pix_thresh) & (f_image > f_threshold))
+        hot_unstables.append((hot_unstable[0].size / detector_size) * 100.)
+        
+        hot_stable = np.where((sci_mean > hot_pix_thresh) & (f_image <= f_threshold))
+        hot_stables.append((hot_stable[0].size / detector_size) * 100.)
+        
+        cold_unstable = np.where((sci_mean <= hot_pix_thresh) & (f_image > f_threshold))
+        cold_unstables.append((cold_unstable[0].size / detector_size) * 100.)
+        
+        cold_stable = np.where((sci_mean <= hot_pix_thresh) & (f_image <= f_threshold))
+        cold_stables.append((cold_stable[0].size / detector_size) * 100.)
+
+    # Determine ideal stability threshold
+    index = 0
+    for i in range(len(cold_stables)):
+        diff = cold_stables[i] - cold_stables[i-1]
+        if diff > 0 and diff <= 0.05:
+            index = i
+            break
+    stability_threshold = round(float(f_thresholds[index]), 2)
+
+    if plot:
+        # Adapted code from Doug's notebook to recreate the figures from WFC3/ ACS ISRS 
+        fig = plt.figure(figsize=(10, 10), dpi=200)
+        plt.style.use('seaborn-v0_8-darkgrid')
+        ax = fig.add_subplot(111)
+        divider = make_axes_locatable(ax)
+        cax = divider.append_axes('right', size='5%', pad=0.2)
+        x_space = np.logspace(np.log10(0.01), np.log10(100000.0), 100)
+        y_space = np.logspace(np.log10(0.0001), np.log10(10000.0), 100)
+        im = ax.hist2d(np.ravel(sci_mean), np.ravel(np.array(f_image)), bins=(x_space, y_space), cmap='hot', norm=colors.LogNorm())
+        
+        ax.grid(True)
+        ax.set_yscale("log")
+        ax.set_xscale("log")
+        ax.axvline(hot_pix_thresh, color='g', label=f"Hot Pixel Threshold ({hot_pix_thresh/dark_exptime} cts/s)", lw=2)
+        ax.axhline(stability_threshold, color='b', label=f'Stability Threshold (F={stability_threshold})', lw=3)
+        if anneal_number is not None:
+            ax.set_title(f"Anneal {anneal_number} Pixel Stability vs Mean Science")
+        else:
+            ax.set_title("Anneal Pixel Stability vs Mean Science")
+        ax.set_ylabel("Pixel Stability (fratio)")
+        ax.set_xlabel("Mean SCI Value (Electrons)")
+        plt.colorbar(im[3], cax=cax)
+        ax.legend()
+        if anneal_number is not None:
+            plt.savefig(os.path.join(plot_dir, f'anneal_{anneal_number}_stability.png'), dpi=300, bbox_inches='tight')
+        else:
+            plt.savefig(os.path.join(plot_dir, 'stability.png'), dpi=300, bbox_inches='tight')
+        plt.close(fig)
+
+        # Adapted code from Doug's notebook to get a stability threshold plot like Fig 4 of WFC3 ISR 2018-15 
+        fig, ax = plt.subplots(figsize=(12, 8))
+
+        ax.stackplot(f_thresholds, hot_unstables, cold_unstables, hot_stables, cold_stables,
+                    labels=["Hot + Unstable", "Cold + Unstable",  "Hot + Stable", "Cold + Stable"],
+                    colors=["red", 'blue', 'orange', 'green'],
+                    alpha=0.6)
+        ax.set_xlim(1,15)
+        ax.set_ylim(10**-1.5,10**2)
+        ax.set_yscale("log")
+        ax.set_ylabel("Number of pixels (% of Detector)")
+        ax.set_xlabel("Stability Ratio")
+        ax.axvline(stability_threshold, color='darkred', lw=2, ls='--', label=f'Stability Threshold (F={stability_threshold})')
+        if anneal_number is not None:
+            ax.set_title(f"Anneal {anneal_number} Pixel Stability Thresholds")
+        else:
+            ax.set_title("Anneal Pixel Stability Thresholds")
+        plt.axis()
+        ax.legend(loc='upper right', frameon=True, fontsize=12)
+        ax.get_yaxis().set_major_formatter(ScalarFormatter())
+        ax.set_yticks([1,2,5,10,50,100])
+        ax.grid(True, which='major', linestyle='--', linewidth=0.5, color='gray', alpha=0.7)
+        if anneal_number is not None:
+            plt.savefig(os.path.join(plot_dir, f'anneal_{anneal_number}_thresholds.png'), dpi=300, bbox_inches='tight')
+        else:
+            plt.savefig(os.path.join(plot_dir, 'thresholds.png'), dpi=300, bbox_inches='tight')
+        plt.close(fig)
+
+    return stability_threshold

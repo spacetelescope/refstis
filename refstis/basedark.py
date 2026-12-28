@@ -5,7 +5,7 @@
 #. Join all imsets from input list into single file
 #. combine and cr-reject
 #. normalize to e/s by dividing by (exptime/gain)
-#. update DQ array with hot pixel information
+#. Create and save a stability mask where 0 is unstable and 1 is stable for use in the weekdark DQ arrays with hot pixel information
 
 .. note::
 
@@ -21,6 +21,7 @@ import numpy as np
 from scipy.ndimage import median_filter
 import shutil
 import argparse
+import os
 
 from . import functions
 from .functions import SIDE2_MJD_START
@@ -84,7 +85,7 @@ def update_sci(filename):
 
 
 def make_basedark(input_list, refdark_name='basedark.fits', bias_file=None,
-                  dark_v_temp=0.07, s2ref_temp=18.):
+                  dark_v_temp=0.07, s2ref_temp=18., anneal_number=None, hot_pix_thresh=0.1, stability_file=None):
     """Make a monthly baseline dark from the input list.
 
     Parameters
@@ -103,6 +104,17 @@ def make_basedark(input_list, refdark_name='basedark.fits', bias_file=None,
 
     s2ref_temp : float, default=18.
         reference temperature for side-2 (°C)
+    
+    anneal_number : int
+        anneal number, used for plotting and filenames related to the stability mask
+
+    hot_pix_thresh : float
+        threshold for identifying hot pixels in counts/s. Used to set the F-ratio threshold. Default is 0.1 cts/s.
+
+    stability_file : str, optional
+        name of the output stability mask, needed by make_weekdark.  Defaults to
+        anneal_<anneal_number>_stability_mask.fits in the same directory as refdark_name.
+
     """
     print('#-------------------------------#')
     print('#        Running basedark       #')
@@ -122,6 +134,7 @@ def make_basedark(input_list, refdark_name='basedark.fits', bias_file=None,
             functions.apply_dark_correction(filename, texpstrt,
                                             dark_v_temp=dark_v_temp, s2ref_temp=s2ref_temp)
 
+
     joined_filename = refdark_name.replace('.fits', '_joined.fits')
     crj_filename = joined_filename.replace('.fits', '_crj.fits')
 
@@ -140,7 +153,6 @@ def make_basedark(input_list, refdark_name='basedark.fits', bias_file=None,
     shutil.copy(crj_filename, refdark_name)
 
     update_sci(refdark_name)
-    # find_hotpix(refdark_name)
 
     functions.update_header_from_input(refdark_name, input_list,
                                        dark_v_temp=dark_v_temp, s2ref_temp=s2ref_temp)
@@ -150,6 +162,13 @@ def make_basedark(input_list, refdark_name='basedark.fits', bias_file=None,
     functions.RemoveIfThere(crj_filename)
     functions.RemoveIfThere(joined_filename)
     # map(functions.RemoveIfThere, flt_list)
+
+    print('Making an unstable pixel mask...')
+    if stability_file is None:
+        label = 'stability_mask.fits' if anneal_number is None else f'anneal_{anneal_number}_stability_mask.fits'
+        stability_file = os.path.join(os.path.dirname(refdark_name), label)
+    stability_file = functions.get_unstable_pixels(flt_list, anneal_number, hot_pix_thresh=hot_pix_thresh, stability_file=stability_file, plot=True)
+    print(f'Unstable pixel mask done for {stability_file}')
 
     print('basedark done for {}'.format(refdark_name))
 
@@ -189,6 +208,25 @@ def call_make_basedark():
                         type=float,
                         default=18.,
                         help='reference temperature for side-2; default=18 °C')
+    
+    parser.add_argument('-a',
+                        dest='anneal_number',
+                        type=int,
+                        default=None,
+                        help='anneal number for the basedark period; default=None')
+
+    parser.add_argument('-t',
+                        dest='hot_pix_thresh',
+                        type=float,
+                        default=0.1,
+                        help='threshold for classifying hot pixels in counts/s; default=0.1 cts/s')
+
+    parser.add_argument('-m',
+                        dest='stability_file',
+                        metavar='MASKNAME',
+                        type=str,
+                        default=None,
+                        help='output name for the stability mask; default="anneal_<number>_stability_mask.fits"')
 
     kwargs = vars(parser.parse_args())
     make_basedark(**kwargs)

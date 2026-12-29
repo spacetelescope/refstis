@@ -1,5 +1,6 @@
 import os
 from astropy.io import fits
+import numpy as np
 from refstis.basejoint import make_basebias
 from refstis.refbias import make_refbias
 from refstis.weekbias import make_weekbias
@@ -63,6 +64,18 @@ def test_weekdark(rawdark_list, tmp_path, basebias, basedark):
     '''Test refstis.weekdark.make_weekdark() with stored outputs of test_basebias()
     and test_basedark().
     '''
+    stability_file = str(tmp_path / 'mask.fits')
+    mask = fits.PrimaryHDU(np.ones((1024, 1024), dtype=np.uint8))
+    mask.header['FTHRESH'] = 1.5
+    mask.writeto(stability_file)
+
+    outfile = str(tmp_path / 'weekdark.fits')
+    make_weekdark(input_list=rawdark_list,
+                  refdark_name=outfile,
+                  thebasedark=basedark,
+                  thebiasfile=basebias,
+                  stability_file=stability_file)
+    
     outfile = str(tmp_path / 'weekdark.fits')
     make_weekdark(input_list=rawdark_list,
                   refdark_name=outfile,

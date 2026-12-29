@@ -951,7 +951,11 @@ def get_stability_threshold(f_image, sci_mean, hot_pix_thresh, dark_exptime, ann
             index = i
             break
     stability_threshold = round(float(f_thresholds[index]), 2)
-
+    
+    in_range = (f_image > 1e-4) & (f_image < 1e4) & (sci_mean > 1e-2) & (sci_mean < 1e5) # Check if there's anything to plot for the F-image (for the CI tests really)
+    if plot and not np.any(in_range):
+        print('No F-ratios in the plotted range, so skipping the stability plots')
+        plot = False
     if plot:
         # Adapted code from Doug's notebook to recreate the figures from WFC3/ ACS ISRS 
         fig = plt.figure(figsize=(10, 10), dpi=200)

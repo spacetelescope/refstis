@@ -36,6 +36,7 @@ dependencies = [
     "scipy",
     "astropy",
     "stistools",
+    "matplotlib",
 ]
 
 [project.urls]

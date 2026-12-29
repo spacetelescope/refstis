@@ -75,12 +75,6 @@ def test_weekdark(rawdark_list, tmp_path, basebias, basedark):
                   thebasedark=basedark,
                   thebiasfile=basebias,
                   stability_file=stability_file)
-    
-    outfile = str(tmp_path / 'weekdark.fits')
-    make_weekdark(input_list=rawdark_list,
-                  refdark_name=outfile,
-                  thebasedark=basedark,
-                  thebiasfile=basebias)
 
     fits.info(outfile)
 

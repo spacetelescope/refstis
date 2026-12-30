@@ -128,6 +128,7 @@ def make_basedark(input_list, refdark_name='basedark.fits', bias_file=None,
     else:
         flt_list = input_list
 
+    cr_masks = functions.get_stability_cr_masks(flt_list) # Get the CRs in the basedark stack for use in the stability mask
     for filename in flt_list:
         texpstrt = fits.getval(filename, 'texpstrt', 0)
         if texpstrt >= SIDE2_MJD_START:
@@ -167,7 +168,7 @@ def make_basedark(input_list, refdark_name='basedark.fits', bias_file=None,
     if stability_file is None:
         label = 'stability_mask.fits' if anneal_number is None else f'anneal_{anneal_number}_stability_mask.fits'
         stability_file = os.path.join(os.path.dirname(refdark_name), label)
-    stability_file = functions.get_unstable_pixels(flt_list, anneal_number, hot_pix_thresh=hot_pix_thresh, stability_file=stability_file, plot=True)
+    stability_file = functions.get_unstable_pixels(flt_list, cr_masks, anneal_number, hot_pix_thresh=hot_pix_thresh, stability_filename=stability_file, plot=True)
     print(f'Unstable pixel mask done for {stability_file}')
 
     print('basedark done for {}'.format(refdark_name))

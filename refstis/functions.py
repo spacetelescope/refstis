@@ -765,7 +765,7 @@ def make_path_safe(filename):
 
     return filename
 
-def get_unstable_pixels(flt_list, anneal_number, hot_pix_thresh, stability_file, plot):
+def get_unstable_pixels(flt_list, cr_masks, anneal_number, hot_pix_thresh, stability_filename, plot):
     """Find unstable pixels across a set of dqicorr/blevcorr/biascorr/temp scaled darks 
 
     Follows the WFC3/UVIS code by Matthew Bourque/ Jennifer Medina, the ACS/WFC code by Dave Borncamp, 
@@ -775,11 +775,13 @@ def get_unstable_pixels(flt_list, anneal_number, hot_pix_thresh, stability_file,
     ----------
     flt_list : list
         list of input dark files over a basedark period
+    cr_masks : dict
+        boolean cosmic ray mask for each filename in flt_list
     anneal_number : int
         anneal number for the basedark period
     hot_pix_thresh : float
         threshold for identifying hot pixels in counts/s
-    stability_file : str
+    stability_filename : str
         name of the output file with 0s where unstable 1s where stable.
     plot : bool
         option to make diagnostic plots
@@ -789,42 +791,15 @@ def get_unstable_pixels(flt_list, anneal_number, hot_pix_thresh, stability_file,
     filename : str
         full_path to the bias subtracted file
     """
-    if stability_file is None:
+    if stability_filename is None:
         label = 'stability_mask.fits' if anneal_number is None else f'anneal_{anneal_number}_stability_mask.fits'
-        stability_file = os.path.join(os.path.dirname(flt_list[0]), label)
-    stability_file = os.path.abspath(stability_file)
+        stability_filename = os.path.join(os.path.dirname(flt_list[0]), label)
+    stability_filename = os.path.abspath(stability_filename)
 
-    # STEP 0: Remove CR flags from the DQ array of the input darks because previous steps in make_basedark() used bd_crreject to get a combined basedark
-    # That has the side effect of populating the flt images with DQ=8192 on a lot of the unstable pixels we actually want to flag as DQ=16
-    for filename in flt_list:
-        with pyfits.open(filename, mode='update') as crj_hdu:
-            crj_hdu[('dq', 1)].data &= ~2**13  # Remove any existing DQ=8192 flags
-
-    # STEP 0.5: Get the dark exposure time for each flt and assert that they're are the same
+    # STEP 1: Get the dark exposure time for each flt and assert that they're are the same
     dark_exptimes = [pyfits.getval(filename, 'TEXPTIME', 0) for filename in flt_list]
     assert all(exptime == dark_exptimes[0] for exptime in dark_exptimes), "All input darks must have the same exposure time"
     dark_exptime = dark_exptimes[0]
-
-    # STEP 1: Now remove actual cosmic rays with parameters CRSIGMAS=40,39,38, CRRADIUS=2.5, and CRTHRESH=0 (different than bd_crreject and based on the WFC3 ISR suggested parameters):
-    input_flts = ', '.join(flt_list) # ocrreject needs it in this format
-    path, name = os.path.split(flt_list[0])
-    name, ext = os.path.splitext(name)
-    trailerfile = os.path.join(path, name + '_anneal_ocrreject_log.txt')
-    output_file = os.path.join(path, name + '_anneal_crj.fits')
-    if os.access(output_file, os.F_OK | os.W_OK):
-        os.remove(output_file)
-    # CR reject them (2 pixel grow square around each) but CRRADIUS is a bit counter-inutive, based on how I understood "Rejection Propagation to Neighboring Pixels" from STIS ISR 1998-11
-    # CRRADIUS=2.5 should be a square centered on the CR pixel with length 5 pixels, which is kind of what WFC3 does: 
-    # "To ensure that the wings of the cosmic rays are completely flagged, we “grow” (i.e. expand) the cosmic ray masks in the DQ arrays of the * blv tmp.fits by a radius of 2 pixels"
-    status = ocrreject(input_flts, output_file, crsigmas='40,39,38', crradius=2.5, crthresh=0, trailer=trailerfile)
-    if status != 0:
-        try:
-            print()
-            with open(trailerfile) as tr:
-                for line in tr.readlines():
-                    print('    {}'.format(line.strip()))
-        finally:
-            raise Exception(f"OCRREJECT failed to combine the darks in this anneal for unstable pixel flagging")
 
     # STEP 2: Replace specific DQ values with NaNs since we don't want them throwing off the F-ratio. From WFC3 ISR 2018-15:
     # pixels that are flagged in the DQ arrays, i.e. bad detector pixels (flag=4), saturated pixels (flag=256), 
@@ -832,7 +807,7 @@ def get_unstable_pixels(flt_list, anneal_number, hot_pix_thresh, stability_file,
     # are set to a NaN value so that they are ignored during future analysis.
 
     for filename in flt_list:
-        # copy all the flt files to a new file with _cleaned.fits suffix so we don't overwrite the original flts
+        # copy all the flt files to a new _cleaned.fits so we don't overwrite the original flts
         path, name = os.path.split(filename)
         name, ext = os.path.splitext(name)
         cleaned_flts = os.path.join(path, name + '_cleaned.fits')
@@ -842,11 +817,11 @@ def get_unstable_pixels(flt_list, anneal_number, hot_pix_thresh, stability_file,
             err_array = hdul[2].data
             dq_array = hdul[3].data
             
-            bad_flags = 4 | 256 | 512 | 1024 | 8192
-            bad_mask = (dq_array & bad_flags) != 0
+            bad_flags = 4 | 256 | 512 | 1024
+            bad_mask = ((dq_array & bad_flags) != 0) | cr_masks[filename]
             data_array[bad_mask] = np.nan
             err_array[bad_mask] = np.nan
-            
+
             # Re-assign the datas array with the NaNs
             hdul[1].data = data_array
             hdul[2].data = err_array
@@ -874,8 +849,8 @@ def get_unstable_pixels(flt_list, anneal_number, hot_pix_thresh, stability_file,
     f_image = (sci_var - err_var) / sci_mean + 1
 
     # STEP 4: Find a suitable F Ratio threshold using f_image, sci_mean
-    stability_threshold = get_stability_threshold(f_image=f_image, sci_mean=sci_mean, hot_pix_thresh=(hot_pix_thresh*dark_exptime), dark_exptime=dark_exptime, anneal_number=anneal_number, plot=True, plot_dir=os.path.dirname(stability_file))
-
+    stability_threshold = get_stability_threshold(f_image=f_image, sci_mean=sci_mean, hot_pix_thresh=(hot_pix_thresh*dark_exptime), dark_exptime=dark_exptime, anneal_number=anneal_number, plot=plot, plot_dir=os.path.dirname(stability_filename))
+    
     # STEP 5: Apply this threshold to the f_image and get a pixel stability mask 
     stability_mask = np.where(f_image > stability_threshold, False, True)
 
@@ -887,14 +862,65 @@ def get_unstable_pixels(flt_list, anneal_number, hot_pix_thresh, stability_file,
     hdu.header['NDARKS'] = (len(flt_list), f'Number of {dark_exptime}s darks used')
     hdu.header['DATE'] = (datetime.datetime.now().isoformat(timespec='seconds'), 'Creation date')
     hdu.header['COMMENT'] = '1 = stable pixel, 0 = unstable'
-    hdu.writeto(stability_file, overwrite=True)
+    hdu.writeto(stability_filename, overwrite=True)
 
     # STEP 7: Clean up the intermediate files
     for f in flt_list_cleaned:
         os.remove(f)
 
-    return stability_file
+    return stability_filename
 
+def get_stability_cr_masks(flt_list):
+    """Find the cosmic rays in a set of dqicorr/blevcorr/biascorr darks
+
+    This has to run before the darks are tempscaled since ocrreject uses the READNSE and ATODGAIN headers which tempscale doesn't update
+
+    Parameters
+    ----------
+    flt_list : list
+        list of BIASCORR input dark files over a basedark period
+
+    Returns
+    -------
+    cr_masks : dict
+        boolean cosmic ray mask (Trues where 8192) for each flt
+    """
+    for filename in flt_list:
+        with pyfits.open(filename, mode='update') as hdul:
+            if 'tempcorr' in hdul[0].header:
+                raise ValueError(f'{filename} is already temperature scaled, cosmic rays need to be found before that')
+            hdul[('dq', 1)].data &= ~8192  # Remove any existing DQ=8192 flags (probably shouldn't be any there to begin with...)
+
+    # Find actual cosmic rays with parameters CRSIGMAS=40,39,38, CRRADIUS=2.5, and CRTHRESH=0 (different than bd_crreject and based on the WFC3 ISR suggested parameters):
+    input_flts = ', '.join(flt_list) # ocrreject needs it in this format
+    path, name = os.path.split(flt_list[0])
+    name, ext = os.path.splitext(name)
+    trailerfile = os.path.join(path, name + '_anneal_ocrreject_log.txt')
+    output_file = os.path.join(path, name + '_anneal_crj.fits')
+    if os.access(output_file, os.F_OK | os.W_OK):
+        os.remove(output_file)
+    # CR reject them (2 pixel grow square around each) but CRRADIUS is a bit counter-inutive, based on how I understood "Rejection Propagation to Neighboring Pixels" from STIS ISR 1998-11
+    # CRRADIUS=2.5 should be a square centered on the CR pixel with length 5 pixels, which is kind of what WFC3 does: 
+    # "To ensure that the wings of the cosmic rays are completely flagged, we “grow” (i.e. expand) the cosmic ray masks in the DQ arrays of the * blv tmp.fits by a radius of 2 pixels"
+    status = ocrreject(input_flts, output_file, crsigmas='40,39,38', crradius=2.5, crthresh=0, trailer=trailerfile)
+    if status != 0:
+        try:
+            print()
+            with open(trailerfile) as tr:
+                for line in tr.readlines():
+                    print('    {}'.format(line.strip()))
+        finally:
+            raise Exception(f"OCRREJECT failed to combine the darks in this anneal for unstable pixel flagging")
+
+    # Save the cosmic ray pixels, then clear them from the flts so the superdark gets the same input as before
+    cr_masks = {}
+    for filename in flt_list:
+        with pyfits.open(filename, mode='update') as hdul:
+            dq = hdul[('dq', 1)].data
+            cr_masks[filename] = (dq & 8192) != 0
+            dq &= ~8192
+
+    return cr_masks
 
 def get_stability_threshold(f_image, sci_mean, hot_pix_thresh, dark_exptime, anneal_number, plot, plot_dir='.'):
     """Take an F-ratio and mean counts image over an anneal and recreate WFC3's method of finding a stability threshold.
@@ -911,6 +937,8 @@ def get_stability_threshold(f_image, sci_mean, hot_pix_thresh, dark_exptime, ann
         Anneal number, only used in plotting
     plot : bool
         Make a sci_mean vs f_image plot
+    plot_dir : str
+        Directory to save the stability plots
 
     Returns
     -------
